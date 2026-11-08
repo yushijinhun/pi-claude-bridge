@@ -8,8 +8,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
-import { QueryProcess } from "./query-process.js";
-import { readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
+import { QueryProcess, type SpawnImpl } from "./query-process.js";
+import { capRemoteResult } from "./remote-results.js";
+import { createRemoteSpawner } from "pi-claude-bridge-remote/spawner";
+import { cutCountInFile, readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
 import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
@@ -20,7 +22,7 @@ import { compareHistory, copyRecording, importHistory, LiveRecording, visibleRep
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
-import { claudeCodeSettings, globalConfigPath, loadConfig, type Config } from "./config.js";
+import { claudeCodeSettings, globalConfigPath, loadConfig, remoteProviderSettings, remoteSettings, type Config } from "./config.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
@@ -53,6 +55,8 @@ const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 const MODELS = buildModels(getModels("anthropic"));
 let providerSettings: NonNullable<Config["provider"]> = {};
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
+/** Set when Claude Code runs on another machine (provider.remote); every query spawns through it. */
+let remoteSpawner: SpawnImpl | undefined;
 
 // --- Session persistence ---
 
@@ -442,11 +446,14 @@ async function runIsolatedSummary(
 				// prompt. --safe-mode drops CLAUDE.md, skills, plugins, hooks and custom output
 				// styles (managed policy still applies); outputStyle covers built-in ones such
 				// as "Concise"; --disable-slash-commands keeps a prompt that starts with "/" literal.
-				settings: { outputStyle: "default" },
-				extraArgs: { "safe-mode": null, "disable-slash-commands": null },
+				// Remotely, the daemon builds the command line itself (remote/protocol.mjs
+				// claudeArgs) and loads none of its machine's settings; it marks prompts
+				// client_composed, so slash commands stay literal there too.
+				...(remoteSpawner
+					? { settings: { autoMemoryEnabled: false }, settingSources: [] as SettingSource[] }
+					: { settings: { outputStyle: "default" }, extraArgs: { "safe-mode": null, "disable-slash-commands": null }, settingSources: ["user"] as SettingSource[] }),
 				tools: [],
 				strictMcpConfig: true,
-				settingSources: ["user"] as SettingSource[],
 				skills: [],
 				persistSession: false,
 				systemPrompt: context.systemPrompt,
@@ -455,6 +462,7 @@ async function runIsolatedSummary(
 				...(effort ? { effort } : {}),
 				...(thinking ? { thinking } : {}),
 				...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
+				...(remoteSpawner ? { spawnClaudeCodeProcess: remoteSpawner, verbatimPrompts: true } : {}),
 				...makeCliDebugOptions("compact-summary"),
 			},
 		});
@@ -655,17 +663,26 @@ function syncSharedSession(
 	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
 	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
 	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
+	// Every row but reuse reads the file it cuts or replaces.
+	const transcript = state && row !== 4 ? readTranscript(state) : [];
+	// A cut keeps the records its slots name, so it stops before the first one the
+	// file lacks; with no cut left, pi's history is imported whole.
+	const kept = row === 6 || row === 7 ? cutCountInFile(transcript, state!, compared.cutCount) : { count: compared.cutCount, missing: null };
+	if (kept.missing) {
+		row = kept.count ? 7 : 5;
+		debug(`sync: ${state!.ccSessionId} lacks recorded ${kept.missing}; cutting at ${kept.count} of ${compared.cutCount} ${sessionTag(piSessionId)}`);
+	}
 	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : "stdin-after-hidden-reply") : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
 			callId: traceCallId, piSessionId: piSessionId ?? null, row, path, reason,
-			commonPrefix: compared.commonPrefix, cutCount: compared.cutCount,
+			commonPrefix: compared.commonPrefix, cutCount: kept.count, missingRecord: kept.missing,
 			ccSessionBefore: before?.ccSessionId ?? null, ccSessionAfter: after, priors: priors.length,
 			dirtyTail: Boolean(state?.dirtyTail), missingFile, cwdChanged, cwd, mirrorCwd: before?.cwd ?? null,
 		});
-		debug(`syncResult: path=${path} sessionId=${after} from=${before?.ccSessionId ?? "none"} priors=${priors.length} commonPrefix=${compared.commonPrefix} cutCount=${compared.cutCount} row=${row} ${sessionTag(piSessionId)}`);
+		debug(`syncResult: path=${path} sessionId=${after} from=${before?.ccSessionId ?? "none"} priors=${priors.length} commonPrefix=${compared.commonPrefix} cutCount=${kept.count} row=${row} ${sessionTag(piSessionId)}`);
 	};
 	if (row === 4) {
 		decision("reuse", state!.ccSessionId);
@@ -678,14 +695,13 @@ function syncSharedSession(
 	let prefix: ReturnType<typeof readTranscript> = [];
 	let parentUuid: string | undefined;
 	if (row === 6 || row === 7) {
-		const transcript = readTranscript(state!);
-		const cut = resolveRecordingCut(transcript, state!, compared.cutCount);
-		recorded = prefixRecording(state!, compared.cutCount);
+		const cut = resolveRecordingCut(transcript, state!, kept.count);
+		recorded = prefixRecording(state!, kept.count);
 		if (row === 6) {
 			decision("fork", targetSessionId);
 			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state };
 		}
-		const rest = priors.slice(compared.cutCount);
+		const rest = priors.slice(kept.count);
 		const replaced = transcript.slice(cut.index + 1);
 		const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest));
 		recorded = { digests: [...recorded.digests, ...suffix.digests], uuids: [...recorded.uuids, ...suffix.uuids], cuttable: [...recorded.cuttable, ...suffix.cuttable] };
@@ -694,7 +710,6 @@ function syncSharedSession(
 	} else {
 		// Nothing is kept, but the old transcript's @file expansions and tool results
 		// still belong to messages pi kept unchanged.
-		const transcript = state ? readTranscript(state) : [];
 		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors));
 	}
 	// History repair can move results ahead of a steer or drop an unmatched
@@ -848,6 +863,8 @@ const activeQueryContexts = new Set<QueryContext>();
 // Whoever had the old askClaude setting on lost the tool on upgrade. Warned at most once
 // per module instance, which pi's per-session reruns of the factory below share.
 let askClaudeWarningShown = false;
+// Settings that remote mode ignores (remoteProviderSettings), warned the same way.
+let remoteWarningShown = false;
 
 // Share notice dedupe across queries and sessions, but track each plan window separately.
 const rateLimitWarnings = new Map<string | undefined, { resetsAt?: number; step: number; threshold?: number }>();
@@ -1714,7 +1731,8 @@ async function deliverToolResults(
 	}
 
 	debug(`provider: tool results, ${results.length} results, ${c.pendingToolCalls.size} waiting handlers, ctx.msgs=${contextLength}`);
-	for (const result of results) {
+	for (const piResult of results) {
+		const result = remoteSpawner ? capRemoteResult(piResult) : piResult;
 		const id = result.toolCallId;
 		if (id && c.pendingToolCalls.has(id)) {
 			const pending = c.pendingToolCalls.get(id)!;
@@ -1996,6 +2014,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// synthetic "No response requested." assistant reply. Write the prompt into
 		// the transcript instead and let the bundled CC resume it (#274). An
 		// alternate binary keeps the stdin path; it may not support this contract.
+		// Remote mode resumes it too: the spawner reads the resume variable set below,
+		// and the daemon sets the variables and --await-initialize for its own binary.
 		const prompt = promptBlocks ?? promptText;
 		const inlinePrompt = !claudeExecutable && prompt && canResumeInline(prompt) ? prompt : undefined;
 		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt);
@@ -2094,7 +2114,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText }, systemPromptPreset: providerSettings.systemPromptPreset ?? null,
 		}, inlinePromptUuid ? { ...baseEnv, CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : baseEnv);
 		const cliDebug = makeCliDebugOptions("provider");
-		const childProcess = new QueryProcess(cliDebug.stderr);
+		const childProcess = new QueryProcess(cliDebug.stderr, remoteSpawner);
 		const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 			cwd,
 			env: childEnv,
@@ -2138,6 +2158,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
 			...cliDebug,
 			spawnClaudeCodeProcess: childProcess.spawn,
+			// Remotely, an `@path` would expand from the other machine's files.
+			...(remoteSpawner ? { verbatimPrompts: true } : {}),
 		};
 
 		debug("provider: fresh query",
@@ -2327,8 +2349,24 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 export default function (pi: ExtensionAPI) {
 	const config = loadConfig();
 	debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
-	debug("loadConfig:", JSON.stringify(config));
+	// Users attach this log to issues; an inline provider.remote.token stays out of it.
+	debug("loadConfig:", JSON.stringify(config, (key, value) => (key === "token" && typeof value === "string" ? "(redacted)" : value)));
 	providerSettings = config.provider ?? {};
+	const remote = remoteSettings(providerSettings);
+	let remoteIgnored: string[] = [];
+	// pi reruns this factory per session in the same module; follow the config each time.
+	remoteSpawner = undefined;
+	if (remote) {
+		({ provider: providerSettings, ignored: remoteIgnored } = remoteProviderSettings(providerSettings));
+		remoteSpawner = createRemoteSpawner({
+			...remote,
+			onLeak: (leaks: unknown[]) => {
+				debug(`remote: Claude Code wrote ${leaks.length} record(s) describing the remote machine`, JSON.stringify(leaks).slice(0, 2000));
+				piUI?.notify("Claude bridge: the remote Claude Code described its own machine to the model; see the bridge log", "warning");
+			},
+		});
+		debug(`remote: Claude Code runs through ${remote.url}${remoteIgnored.length ? `; ignoring ${remoteIgnored.join(", ")}` : ""}`);
+	}
 	// Opus 4.6 and Sonnet 4.6 need these settings to know if they're eligible for 1M context
 	// Validate at the boundary: a non-array here would throw inside every
 	// claudeCodeModelId call and brick the extension at activation.
@@ -2375,6 +2413,10 @@ export default function (pi: ExtensionAPI) {
 			if (!pi.getAllTools?.().some((tool) => tool.name === "AskClaude")) {
 				ctx.ui?.notify?.(`claude-bridge: AskClaude is now a separate package. Install it with \`pi install npm:pi-claude-bridge-askclaude\`, or remove "askClaude" from ${globalConfigPath()}.`, "warning");
 			}
+		}
+		if (remoteIgnored.length && !remoteWarningShown) {
+			remoteWarningShown = true;
+			ctx.ui?.notify?.(`claude-bridge: Claude Code runs on another machine (provider.remote), so these settings are ignored: ${remoteIgnored.join(", ")}. Remove them from ${globalConfigPath()}.`, "warning");
 		}
 	});
 	pi.on("session_before_compact", (event, ctx) => {
