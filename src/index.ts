@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
-import { QueryProcess, type SpawnImpl } from "./query-process.js";
+import { QueryProcess, type ObservableProcess, type SpawnImpl } from "./query-process.js";
 import { capRemoteResult } from "./remote-results.js";
 import { createRemoteSpawner } from "pi-claude-bridge-remote/spawner";
 import { cutCountInFile, readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
@@ -429,9 +429,11 @@ async function runIsolatedSummary(
 ): Promise<void> {
 	let sdkQuery: ReturnType<typeof query> | undefined;
 	let wasAborted = false;
-	// Why the request cannot succeed if sent again, from Claude Code's own report.
+	// Why the request cannot succeed if sent again: Claude Code's own report, or its daemon's.
 	let refused: number | undefined;
-	const refusal = () => refusalReport(refused, options?.onResponse, model);
+	let remoteChild: ObservableProcess | undefined;
+	const spawnRemote = remoteSpawner;
+	const refusal = () => refusalReport(refused ?? remoteChild?.verdict?.status, options?.onResponse, model);
 	const traceQueryId = traceId("summary");
 	const onAbort = () => {
 		wasAborted = true;
@@ -481,7 +483,7 @@ async function runIsolatedSummary(
 				...(effort ? { effort } : {}),
 				...(thinking ? { thinking } : {}),
 				...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
-				...(remoteSpawner ? { spawnClaudeCodeProcess: remoteSpawner, verbatimPrompts: true } : {}),
+				...(spawnRemote ? { spawnClaudeCodeProcess: (spawnOptions) => (remoteChild = spawnRemote(spawnOptions)), verbatimPrompts: true } : {}),
 				...makeCliDebugOptions("compact-summary"),
 			},
 		});
@@ -2310,8 +2312,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (queryCtx.turnOutput && queryCtx.currentPiStream) {
 				queryCtx.turnOutput.stopReason = wasAborted ? "aborted" : "error";
 				queryCtx.turnOutput.errorMessage ??= errorMessage(error);
-				// Claude Code's own report of a refused login.
-				const refusal = wasAborted ? undefined : refusalReport(queryCtx.refusalStatus, queryCtx.currentOnResponse, model);
+				// Claude Code's own report of a refused login, or its daemon's when no login is left.
+				const refusal = wasAborted ? undefined : refusalReport(queryCtx.refusalStatus ?? childProcess.verdict?.status, queryCtx.currentOnResponse, model);
 				endCurrentPiStream(queryCtx, { type: "error", reason: wasAborted ? "aborted" : "error", error: queryCtx.turnOutput }, refusal);
 			}
 		};

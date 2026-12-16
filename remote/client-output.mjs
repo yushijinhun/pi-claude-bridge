@@ -11,8 +11,8 @@ export class ModNotStarted extends ClientError {
 	constructor() { super("Claude Code did not start the remote context mod; check the daemon's version and hook policy"); }
 }
 
-// A worker that came up without the mod has read no prompt and sends no
-// request. Before it is stopped it gets this long for two
+// A worker that came up without the mod, or that only checked for it, has no
+// prompt and sends no request. Before it is stopped it gets this long for two
 // things Claude Code begins with: fetching its organization's settings, which
 // a cache from before those settings allowed the mod needs, and renewing a
 // login that is about to expire, which must not be cut off.
@@ -34,7 +34,8 @@ function redactStrings(value, redact) {
 	return value;
 }
 
-/** Keep UUIDs (including parallel siblings) and skip removed parents. */
+/** Keep UUIDs (including parallel siblings) and skip removed parents. Also
+ * used when checkpointing an interrupted worker before an account switch. */
 export function filterRecords(records, keep) {
 	const removed = new Map();
 	const kept = records.filter((r) => {
@@ -95,7 +96,8 @@ function clientFrame(m, cwd, ready, log, redact) {
 	const reply = control?.response;
 	const init = m.type === "system" && m.subtype === "init";
 	// Require a signal from the running mod before acknowledging initialize
-	// (and before any init without a control reply).
+	// (and before any init without a control reply). Check replacement workers
+	// too, even though their initialization never reaches the client.
 	if (!ready && (reply?.account || init)) throw new ModNotStarted();
 	if (reply) {
 		if (reply.account) reply.account = {};

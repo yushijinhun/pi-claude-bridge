@@ -9,6 +9,7 @@
 //       [--listen 127.0.0.1:7878 | --listen unix:/path/to/socket] [--path /]
 //       [--max-runs 8] [--keepalive-seconds 20] [--claude /path/to/claude]
 //       [--spawn-cwd DIR] [--tmp-dir DIR] [--agent-sdk-version 0.3.321] [--keep-days 30]
+//       [--accounts-file FILE]
 //
 // Options take `--name value` or `--name=value`; an unknown option stops the
 // daemon. --listen takes host:port, an IPv6 host in brackets ([::1]:7878), or
@@ -28,7 +29,7 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, STATUS_CODES } from "node:http";
 import { connect } from "node:net";
 import os from "node:os";
@@ -38,13 +39,16 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { BEHIND_LIMIT_MS, CHANNEL, channelMessage, claudeArgs, claudeCodeEnv, INLINE_PROMPT_ENV, json, keepAlive, MAX_MESSAGE_BYTES, MODEL, projectDirName, parseJsonl, REQUEST_KEYS, sendChannel, sending, SHA256, sha256, SUBPROTOCOL, THINKING, toJsonl, UUID } from "./protocol.mjs";
 import { ClientError, clientTranscript, ModNotStarted, readWorkerOutput, redactor, SETTLE_MS } from "./client-output.mjs";
+import { AccountPool } from "./accounts.mjs";
+import { PooledProcess } from "./pooled-process.mjs";
 
 const USAGE = `usage: claude-remote-daemon --token-file FILE [--listen 127.0.0.1:7878 | --listen unix:/path/to/socket] [--path /]
-    [--max-runs 8] [--keepalive-seconds 20] [--claude PATH] [--spawn-cwd DIR] [--tmp-dir DIR] [--agent-sdk-version 0.3.321] [--keep-days 30]`;
+    [--max-runs 8] [--keepalive-seconds 20] [--claude PATH] [--spawn-cwd DIR] [--tmp-dir DIR] [--agent-sdk-version 0.3.321] [--keep-days 30]
+    [--accounts-file FILE]`;
 const fatal = (message) => { console.error(`claude-remote: ${message}`); process.exit(2); };
 // A typo or a removed option (--token, --tls-cert) stops the daemon instead of
 // being ignored.
-const OPTIONS = new Set(["listen", "path", "token-file", "claude", "spawn-cwd", "tmp-dir", "agent-sdk-version", "keep-days", "max-runs", "keepalive-seconds"]);
+const OPTIONS = new Set(["listen", "path", "token-file", "claude", "spawn-cwd", "tmp-dir", "agent-sdk-version", "keep-days", "max-runs", "keepalive-seconds", "accounts-file"]);
 const options = new Map();
 for (let i = 2; i < process.argv.length; i++) {
 	const arg = process.argv[i];
@@ -224,7 +228,7 @@ const PARENT_SESSION_VARS = [
 	"CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
 ];
 
-/** `resumePrompt`: Claude Code resumes the prompt at the end of the session file. */
+/** Resume a prompt in the session file or a turn interrupted by an account switch. */
 function claudeEnv(resumePrompt = false) {
 	const env = { ...process.env };
 	if (env.CLAUDECODE) for (const name of PARENT_SESSION_VARS) delete env[name];
@@ -246,13 +250,18 @@ let CLAUDE_VERSION;
 try { CLAUDE_VERSION = /^\S+/.exec(execFileSync(CLAUDE, ["--version"], { env: claudeEnv(), encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] }).trim())[0]; }
 catch (error) { fatal(`could not run ${CLAUDE} --version: ${String(error.message).split("\n")[0]}`); }
 
-// The sessions the daemon ran stay in Claude Code's own config directory.
-const SESSION_DIR = CLAUDE_DIR;
+let POOL;
+try { if (flag("accounts-file")) POOL = new AccountPool(flag("accounts-file"), privateDir, log); }
+catch (error) { fatal(`cannot load --accounts-file: ${error.message}`); }
+// Keep the authoritative cache separate from every account's working copy,
+// including when an account uses the daemon's default CLAUDE_CONFIG_DIR.
+const SESSION_DIR = POOL ? privateDir(`${SPAWN_CWD_REAL}.sessions`) : CLAUDE_DIR;
 const PROJECT_DIR = join(SESSION_DIR, "projects", projectDirName(SPAWN_CWD_REAL));
 // Claude Code's temporary files for the spawn directory, one folder per session.
 const PROJECT_TMP = join(CC_TMPDIR, `claude-${UID}`, projectDirName(SPAWN_CWD_REAL));
 // The daemon's notes on the session files it keeps (see "Stored sessions").
 const NOTES_DIR = join(SESSION_DIR, "claude-remote", projectDirName(SPAWN_CWD_REAL));
+const preferredAccounts = new Map();
 
 // What A must not learn about a login on B: its address and ids, which Claude
 // Code keeps in .claude.json, and its config directory.
@@ -358,6 +367,7 @@ function readNote(id) {
 	try { return JSON.parse(readFileSync(notePath(id), "utf8")); } catch { return null; }
 }
 function forget(id) {
+	preferredAccounts.delete(id);
 	rmSync(notePath(id), { force: true });
 	removeSession(id);
 }
@@ -376,12 +386,13 @@ function storedCopy(id, have, aCwd) {
  * those. */
 function store(id, base, aCwd) {
 	const b = readFileSync(sessionFile(id));
-	const redact = redactFor(ownLogin());
+	// A row can come from any login the session ran on.
+	const redact = redactFor(POOL ? POOL.accounts.flatMap((a) => loginValues(a.configDir)) : ownLogin());
 	const bytes = Buffer.from(toJsonl(clientTranscript(parseJsonl(b.toString("utf8")), aCwd, redact)));
 	const from = base && base.length <= bytes.length && sha256(bytes.subarray(0, base.length)) === base.hash ? base.length : 0;
 	// Someone may have removed the notes while the daemon runs.
 	mkdirSync(NOTES_DIR, { recursive: true, mode: 0o700 });
-	writeFileSync(notePath(id), JSON.stringify({ aHash: sha256(bytes), aLength: bytes.length, bLength: b.length, aCwd }), { mode: 0o600 });
+	writeFileSync(notePath(id), JSON.stringify({ aHash: sha256(bytes), aLength: bytes.length, bLength: b.length, aCwd, ...(preferredAccounts.has(id) ? { account: preferredAccounts.get(id) } : {}) }), { mode: 0o600 });
 	return { from, bytes: bytes.subarray(from) };
 }
 
@@ -402,6 +413,16 @@ function sweep() {
 			if (busy.has(id) || existsSync(notePath(id))) continue;
 			if (UUID.test(id)) removeSession(id);
 			else rmSync(join(dir, name), { recursive: true, force: true });
+		}
+	}
+	if (POOL) for (const account of POOL.accounts) {
+		const dir = join(account.configDir, "projects", projectDirName(SPAWN_CWD_REAL));
+		if (!existsSync(dir)) continue;
+		for (const name of readdirSync(dir)) {
+			const id = name.replace(/\.jsonl$/, "");
+			if (busy.has(id) || !UUID.test(id)) continue;
+			rmSync(join(dir, name), { recursive: true, force: true });
+			rmSync(join(account.configDir, "session-env", id), { recursive: true, force: true });
 		}
 	}
 }
@@ -821,10 +842,11 @@ function handle(ws, socket, ended) {
 		if (done) return;
 		try { message(data, isBinary); } catch (error) { fail(`bad message: ${error.message}`); }
 	});
-	// Claude Code's stdin takes A's lines as fast as it reads them. What A sends
-	// behind `initialize` waits until Claude Code has answered that with the mod
-	// running (io.initialized): the Agent SDK writes the prompt right behind
-	// `initialize`, and a worker without the mod must not read one.
+	// Claude Code's stdin takes A's lines as fast as it reads them. Without an
+	// account pool, what A sends behind `initialize` waits until Claude Code has
+	// answered that with the mod running (io.initialized): the Agent SDK writes
+	// the prompt right behind `initialize`, and a worker without the mod must
+	// not read one. A pool holds prompts back itself.
 	let draining = false;
 	let initializing = false;
 	let endBehind = false;
@@ -837,7 +859,7 @@ function handle(ws, socket, ended) {
 	};
 	const stdin = validatedStdin((message) => {
 		if (initializing) return void behindInitialize.push(message);
-		initializing = message.type === "control_request" && message.request.subtype === "initialize";
+		initializing = !POOL && message.type === "control_request" && message.request.subtype === "initialize";
 		write(message);
 	}, (reason) => {
 		stopReason = reason;
@@ -907,7 +929,7 @@ function start(hello, stored, upload, io) {
 
 	const args = argsOnB({ kind, model, thinking, ...session });
 	const spawnedAt = Date.now();
-	const child = spawn(CLAUDE, args, { cwd: SPAWN_CWD_REAL, env: claudeEnv(inlinePrompt), stdio: ["pipe", "pipe", "pipe"] });
+	const child = POOL ? pooledProcess({ kind, model, thinking, opened, target, args, stored, inlinePrompt, aCwd }) : spawn(CLAUDE, args, { cwd: SPAWN_CWD_REAL, env: claudeEnv(inlinePrompt), stdio: ["pipe", "pipe", "pipe"] });
 	// A child that could not start (its binary gone, say) has no pid, and its
 	// error event says why.
 	const started = child.pid !== undefined;
@@ -918,16 +940,20 @@ function start(hello, stored, upload, io) {
 		error ??= failure instanceof ClientError ? failure.message
 			: started ? "remote Claude Code worker failed; see the daemon's log" : "could not start Claude Code; see the daemon's log";
 	};
-	const endOutput = readWorkerOutput(child, aCwd, (m) => {
+	// PooledProcess already decoded and filtered each worker's output.
+	let endOutput;
+	if (POOL) child.stdout.on("data", (d) => io.out(CHANNEL.stdout, d));
+	else endOutput = readWorkerOutput(child, aCwd, (m) => {
 		if (m.type === "control_response") io.initialized();
 		io.out(CHANNEL.stdout, `${JSON.stringify(m)}\n`);
 	}, (failure) => {
 		failed(failure);
 		if (!(failure instanceof ModNotStarted)) return child.kill("SIGTERM");
-		// The run fails, and the next one starts from the settings Claude Code
-		// fetches meanwhile. A worker that resumes the prompt in the session file
-		// is stopped before its request leaves. Any other has read no prompt
-		// (io.initialized) and stays for SETTLE_MS.
+		// As in a pool (PooledProcess.modNotStarted), without another account to
+		// go on with: the run fails, and the next one starts from the settings
+		// Claude Code fetches meanwhile. A worker that resumes the prompt in the
+		// session file is stopped before its request leaves. Any other has read
+		// no prompt (io.initialized) and stays for SETTLE_MS.
 		if (inlinePrompt) {
 			child.kill("SIGTERM");
 			settle(model);
@@ -939,7 +965,7 @@ function start(hello, stored, upload, io) {
 	child.on("close", (code, signal) => {
 		const files = {};
 		let file = null;
-		if (!signal) {
+		if (endOutput && !signal) {
 			try { endOutput(); } catch (failure) { failed(failure); }
 		}
 		try {
@@ -963,9 +989,65 @@ function start(hello, stored, upload, io) {
 			const returned = Object.entries(files).map(([id, f]) => `${id}(${f.from ? `+${f.length} after ${f.from}` : f.length})`).join(",");
 			log(`exit pid=${child.pid} code=${code} signal=${signal} returned=${returned || "-"}${error ? ` (${error})` : ""}`);
 		}
-		io.exit({ code, signal, files, ...(error ? { error } : {}) }, file);
+		// A pooled run that no login can serve also says that asking again cannot help.
+		io.exit({ code, signal, files, ...(error ? { error } : {}), ...(child.verdict ?? {}) }, file);
 	});
 	return child;
+}
+
+function pooledProcess({ kind, model, thinking, opened, target, args, stored, inlinePrompt, aCwd }) {
+	const id = target ?? opened;
+	const read = (path) => existsSync(path) ? parseJsonl(readFileSync(path, "utf8")) : [];
+	const records = read(sessionFile(opened));
+	return new PooledProcess({
+		pool: POOL, model, sessionId: id, persistent: kind === "provider", clientCwd: aCwd,
+		preferred: stored?.account ?? preferredAccounts.get(id),
+		records, log,
+		// The prompt A wrote at the end of the file (start() checked it is one).
+		resumedPrompt: inlinePrompt ? records.at(-1).uuid : undefined,
+		onAccount: (account) => preferredAccounts.set(id, account),
+		checkpoint: (records) => {
+			if (records.length) writeFileSync(sessionFile(id), toJsonl(records), { mode: 0o600 });
+		},
+		launch: (account, { recovery, resumePrompt, sdkMcpServers }) => {
+			checkDirs();
+			privateDir(account.configDir);
+			const project = privateDir(join(account.configDir, "projects", projectDirName(SPAWN_CWD_REAL)));
+			const ids = [...new Set([opened, target].filter(Boolean))];
+			for (const session of ids) {
+				const path = join(project, `${session}.jsonl`);
+				rmSync(path, { force: true });
+				if (existsSync(sessionFile(session))) copyFileSync(sessionFile(session), path);
+				blockSavedFiles(session, project);
+			}
+			const env = { ...claudeEnv(resumePrompt), CLAUDE_CONFIG_DIR: account.configDir };
+			// A daemon launched from an authenticated shell must still use each
+			// directory's login, rather than one environment credential for all.
+			for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]) delete env[name];
+			// The last record can be a tool result. Sending a continuation on
+			// stdin then inserts "No response requested." (#274). Let Claude Code
+			// resume the interrupted turn, with --await-initialize so it gets
+			// pi's prompt and tools before the first request (#306).
+			const workerArgs = recovery ? argsOnB({ kind, model, thinking, resume: id, inlinePrompt: true }) : args;
+			// On 2.1.321 a resumed user turn can still race MCP discovery. Declare
+			// pi's SDK server up front if the first worker had it (src/skills.ts).
+			if (recovery && sdkMcpServers?.includes("custom-tools")) {
+				workerArgs.push("--mcp-config", JSON.stringify({ mcpServers: { "custom-tools": { type: "sdk", name: "custom-tools" } } }));
+			}
+			return {
+				child: spawn(CLAUDE, workerArgs, { cwd: SPAWN_CWD_REAL, env, stdio: ["pipe", "pipe", "pipe"] }),
+				redact: redactFor(loginValues(account.configDir)),
+				read: () => read(join(project, `${existsSync(join(project, `${id}.jsonl`)) ? id : opened}.jsonl`)),
+				cleanup: () => {
+					for (const session of ids) {
+						rmSync(join(project, `${session}.jsonl`), { force: true });
+						rmSync(join(project, session), { recursive: true, force: true });
+						rmSync(join(account.configDir, "session-env", session), { recursive: true, force: true });
+					}
+				},
+			};
+		},
+	});
 }
 
 sweep();

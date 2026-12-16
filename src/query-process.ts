@@ -8,6 +8,9 @@ import type { SpawnedProcess, SpawnOptions } from "@anthropic-ai/claude-agent-sd
 export type ObservableProcess = SpawnedProcess & {
 	stderr: NodeJS.ReadableStream;
 	once(event: "close", listener: () => void): unknown;
+	/** Set by a remote child whose daemon stopped the run and said that sending the same
+	 *  request again cannot succeed; `status` is the HTTP status that says why. */
+	verdict?: { retry: false; status: number };
 };
 export type SpawnImpl = (options: SpawnOptions) => ObservableProcess;
 
@@ -34,6 +37,10 @@ export class QueryProcess {
 		child.once("close", () => this.resolveExit());
 		return child;
 	};
+	/** The child's verdict (ObservableProcess), once it has one. */
+	get verdict(): ObservableProcess["verdict"] {
+		return this.child?.verdict;
+	}
 	/** A query constructor can throw after spawning, before returning a handle. */
 	terminate(): void {
 		this.close();

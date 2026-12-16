@@ -20,7 +20,9 @@ Validation with real Claude Code binaries and Agent SDK 0.3.321 against a local 
 | Check | Result |
 |---|---|
 | `remote/test/e2e-mock.mjs` | 87/87 on Claude Code 2.1.321 and on 2.1.346, with A's project hidden from B by bubblewrap |
-| Remote unit tests and typecheck | 16/16; `tsc --noEmit` clean |
+| `remote/test/e2e-pool.mjs` | 38/38 on 2.1.321 and on 2.1.346, including sessions recorded without the mod, account recovery and workers that start without the mod |
+| Remote unit tests and typecheck | 30/30; `tsc --noEmit` clean |
+| Real requests, recorded with `diag/capture-proxy.mjs` between Claude Code 2.1.346 and the API (see "Real requests") | 20 requests from real pi turns on a Team login whose organization allows the mod, 19 on Mythos 5.2 and 1 on Opus 5.5. In the 17 that went through this daemon, the system prompt is the billing header and pi's prompt, the tools are pi's, and the messages hold nothing of Claude Code's but the line in front of a message sent mid-turn |
 
 ## Architecture
 
@@ -144,6 +146,8 @@ The mod keeps the first two lines. Without the first, the model has no sign that
 
 **A worker without the mod.** For a Team or Enterprise login, or with managed settings on B, Claude Code's guard passes the hooks of a `--plugin-dir` mod over unless the organization's settings leave the guard out ("Team and Enterprise logins" in [README.md](README.md)). Claude Code decides that from the settings it cached and fetches the current ones meanwhile. Measured on 2.1.346 with a Team login: the guard was decided 53 ms after the start, `SessionStart` fired at 75 ms, the initialization reply came at 81 ms and the fetch returned at 222 ms. A worker stopped at the reply exits before the fetch ends, so with settings cached before the organization allowed the mod, three starts in a row failed the same way. With `forceRemoteSettingsRefresh` in the settings the fetch (140 ms) comes before the decision (157 ms). A worker without the mod has read no prompt, so B leaves it running until two seconds after its start (`SETTLE_MS` in `client-output.mjs`) and then stops it; an idle Claude Code updated its cache after 205 ms. The run fails, and the next one starts from the fetched settings. The two seconds also keep B from cutting off the renewal of a login: with one that ends within five minutes, Claude Code 2.1.346 asks its sign-in service for a new one 34 ms after its start, before it answers `initialize`. A worker that resumes a prompt from the session file sends its request unasked and cannot wait. It is stopped at the reply, and B then runs Claude Code for two seconds with nothing on its stdin (`settle` in `daemon.mjs`).
 
+**In an account pool** the turn goes on with another account. The pool holds A's prompts itself until a worker has initialized with the mod. It tries an account whose worker lacked the mod once more and, with the mod still missing, passes it over for five minutes at a time (`withoutMod` in `accounts.mjs`) and names it once in the log. A worker that takes over a turn after an account switch sends its request unasked too. The pool starts such a worker, or one that resumes a prompt from the session file, only on an account whose Claude Code ran the mod in the last ten minutes and whose login needs no renewal (`trusted` in `accounts.mjs`). Elsewhere a worker that only initializes goes first (`check=true` in the log), which took about 100 ms here.
+
 ## What A gets back
 
 Keeping a reminder from the model does not keep it out of the session file or the SDK's messages, so the daemon filters both on their way to A (`client-output.mjs`).
@@ -200,9 +204,9 @@ A sends no environment variables, and the daemon refuses a spawn request that ha
 | `DISABLE_AUTO_COMPACT` | `1` | `CC_CHILD_ENV`: pi owns compaction |
 | `CLAUDE_CODE_ELEGANT_MEADOW` | `0` | `CC_CHILD_ENV`: disables request recording; the client filter also removes existing request records |
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | `1` | `CC_CHILD_ENV` |
-| `CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS` | `1`, or `0` for an inline prompt | `CC_CHILD_ENV`. `0` lets Claude Code resume an interrupted turn regardless of age |
-| `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` | `1` for an inline prompt, otherwise unset | what the bridge sets for a prompt it wrote into the session file (#274); the daemon's own value is removed, as the bridge removes pi's |
-| `CLAUDE_CODE_RESUME_PROMPT` | `[pi-claude-bridge] Continue the interrupted turn.` for an inline prompt, otherwise unset | the text Claude Code adds to a turn it resumes; the mod removes this marker from the request (see "What the model reads"). The daemon's own value is removed |
+| `CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS` | `1`, or `0` for an inline prompt or account recovery | `CC_CHILD_ENV`. `0` lets Claude Code resume an interrupted turn regardless of age |
+| `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` | `1` for an inline prompt or account recovery, otherwise unset | what the bridge sets for a prompt it wrote into the session file (#274); the daemon's own value is removed, as the bridge removes pi's |
+| `CLAUDE_CODE_RESUME_PROMPT` | `[pi-claude-bridge] Continue the interrupted turn.` for an inline prompt or account recovery, otherwise unset | the text Claude Code adds to a turn it resumes; the mod removes this marker from the request (see "What the model reads"). The daemon's own value is removed |
 | `CLAUDE_CODE_SILENT_TURN_REMINDER` | `0` | `CC_CHILD_ENV` |
 | `CLAUDE_CODE_TOTAL_TOKENS_REMINDER` | `off` | `CC_CHILD_ENV` |
 | `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` | `16384` | `CC_CHILD_ENV` |
@@ -255,6 +259,8 @@ Two bridge settings change these flags: `autoMemoryEnabled: true` and `strictMcp
 On B a normal query gets `--setting-sources=` instead of `--setting-sources=user`, so B's own Claude Code settings stay out. The `--settings` values still apply; auto memory, for one, stays off. The daemon adds `--plugin-dir <bundled context-mod>` to every query. It gives fresh sessions and isolated summaries `--session-id=<id>`; summaries also have `--no-session-persistence`.
 
 **System prompt.** The bridge sends pi's prompt as `initialize.systemPrompt`, and a summary query sends its own prompt there. B makes that the whole prompt for every client (`stdinOnB` in `daemon.mjs`). Text in `initialize.appendSystemPrompt`, which an older bridge sends for Claude Code's preset to go in front of, moves to the end of `systemPrompt`. A request with neither gets an empty prompt, since Claude Code would otherwise use its own. Every provider worker has `--system-prompt-snapshot off`, so a session runs with the prompt of the current query and never with one it saved.
+
+**Account recovery.** A worker that takes over an interrupted turn has Claude Code resume it from the session file, with the resume variables and `--await-initialize`. The file can end with a tool result, and a continuation sent on stdin would get the synthetic reply described below in front of it. If the client registered `custom-tools`, B declares that SDK server in `--mcp-config` on recovery: on 2.1.321, a resumed user prompt could otherwise reach the API without its tools even with `--await-initialize`.
 
 **A prompt in the session file.** After a tool result, an aborted tool call, a restart or a compaction, a prompt sent on stdin follows another user record, and Claude Code puts a synthetic "No response requested." reply between the two (#274). The bridge then writes the prompt into the session file instead and has Claude Code resume it, which it says in the SDK's environment (`CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`). The spawner sends that as `session.inlinePrompt`, and B sets the resume variables (see the table in "Claude Code's environment on B") and passes `--await-initialize`, without which Claude Code can send the resumed request before pi's tools are registered (#306). Agent SDK 0.3.308 already emits that flag in some cases, so each tested Claude Code accepts it. B refuses the run when the file does not end with a user record, since Claude Code would then wait for a prompt on stdin that A does not send (test T24).
 
@@ -320,9 +326,9 @@ Claude Code's normal global state in B's `~/.claude` (for example the project en
 
 ## Stored sessions on B
 
-After a provider run, B keeps the private session under `<cache>/projects/<spawn directory>/` and a note in `<cache>/claude-remote/<spawn directory>/<id>.json`. The cache is B's Claude config directory.
+After a provider run, B keeps the private session under `<cache>/projects/<spawn directory>/` and a note in `<cache>/claude-remote/<spawn directory>/<id>.json`. For a single login the cache is B's Claude config directory. For a pool it is `<real-spawn-cwd>.sessions`, separate from each account's working copy.
 
-The note records the hash and length of A's filtered copy, B's file length and A's working directory.
+The note records the hash and length of A's filtered copy, B's file length, A's working directory and, for a pool, the last account when known.
 
 **A resume.** The spawner hashes its copy and sends the hash as `have`. B reuses its file when the note matches that hash, A's directory and B's file length. Otherwise B requests A's copy with `need`. After the run, B filters the file, compares the prefix of the filtered bytes with A's copy by length and hash, then writes a new note. A atomically installs the suffix appended to its copy or a complete replacement. A copy that holds rows the filter drops gets the replacement: its prefix no longer matches.
 
@@ -344,8 +350,9 @@ The package `pi-claude-bridge-remote` (`remote/`, an npm workspace of the bridge
 - `daemon.mjs` (`claude-remote-daemon`) runs on B. It handles the WebSocket server and its checks, request checks, Claude Code's command line and fixed environment, the stdin allowlist, stored sessions and their notes, blocking image saves, returning transcripts and relaying SDK messages.
 - `spawner.mjs` is the `spawnClaudeCodeProcess` for A. It turns the SDK's command line into the four request fields, with `session.inlinePrompt` from the SDK's environment, sends them with A's working directory and the hash of A's copy (the copy itself when B asks), and stores the returned lines before emitting `exit`/`close`. A failure outside Claude Code becomes an `error` event that names the reason. It stores only the session file the run asked for.
 - `context-mod/` is the Claude Code mod that removes what Claude Code adds to a conversation: hooks on its prompt parts and on its requests to the API. `client-output.mjs` checks worker startup, filters SDK and transcript data, replaces known private values in startup messages and error text, and repairs parents when records are dropped.
+- `accounts.mjs` and `pooled-process.mjs` handle scheduling, cooldowns and worker replacement.
 - `protocol.mjs` has the subprotocol, the messages and channels, the request fields, keepalive, sending session files in fragments, `claudeArgs()`, Claude Code's fixed environment, the resume marker and Claude Code's project-directory naming.
-- `test/`: `e2e-mock.mjs`, `mock-api.mjs`, `pi-e2e.sh`, `run-int-remote.sh`.
+- `test/`: `e2e-mock.mjs`, `e2e-pool.mjs`, `mock-api.mjs`, `pi-e2e.sh`, `run-int-remote.sh`.
 
 In the bridge, `src/`:
 
@@ -384,6 +391,32 @@ In the bridge, `src/`:
 
 The test also checks every captured request for Claude Code's reminders, and SDK frames and transcripts for B's paths.
 
+**`node --test remote/test/e2e-pool.mjs`** uses isolated dummy OAuth logins and a local mock API. It checks account switches, tool calls and results, initialization frames, an API error's text, accounts whose Claude Code starts without the mod, summaries and cached resumes.
+
+- **What the model reads.** Every run's requests must hold pi's prompt alone after the billing header, pi's tools alone, and no text of Claude Code's in the messages; on 2.1.346 also no identity line and no resume marker. Separate tests cover a bridge that sends the preset form, a run without a prompt, a request that Claude Code sends again after a dropped connection, a message sent mid-turn, and the log's one line per removal.
+- **After a switch.** On 2.1.346 the request that resumes a turn must have the same messages as the rejected one, after a tool result and for a prompt resumed from the session file.
+- **The date.** One test runs the second turn on a daemon whose time zone puts it on a later date, and finds neither date in a request.
+- **A session recorded without the mod.** One test starts with a file written by Claude Code without the mod, resumes it through the daemon from a Git checkout with a distinctive branch name, then uploads the filtered copy to a second daemon. It checks the original question, session ID and parent links, and checks for account IDs, email, paths and the branch on the client.
+
+### Real requests
+
+Recorded on 2026-12-16 with `diag/capture-proxy.mjs` between Claude Code 2.1.346 and the API. A ran pi 1.10.0 with its usual extensions, and B a pool daemon whose accounts were copies of one Team login without its refresh token. 20 requests reached the API, 19 on Mythos 5.2 and 1 on Opus 5.5. The proxy answered three more itself with a 429, to make the daemon switch accounts.
+
+| Run | Requests | Result |
+|---|---|---|
+| A fresh turn on Mythos 5.2, from this bridge and from an older one that sends the preset form | 2 | `system` is the billing header and pi's prompt (about 12,600 characters), `tools` are pi's 13, and `messages` are the prompt and the empty `system` message with the effort. The two requests differ in the billing header's values and in one path inside pi's prompt, since the two pi processes had different agent directories |
+| The same on Opus 5.5, from the older bridge | 1 | The same shape |
+| A turn with a tool call | 2 | The second request adds the tool call and its result, and nothing else |
+| A message sent mid-turn, through the Agent SDK as the bridge sends a steer | 3 | The message arrives after the tool result as `The user sent a new message while you were working:` and the message's text. The model did what it said |
+| A 429 on the request after a tool result | 2, and 1 from the proxy | The second account's request has the `messages`, the `tools` and the prompt of the rejected one, and the model finished the turn |
+| A 429 on a turn's first request | 1, and 1 from the proxy | The same |
+| A 429 while the other account was cooling down | 1, and 1 from the proxy | The run failed with `Claude quota exceeded: rate limit (retry-after-ms=74022)`. pi-limits-wait waited, and its retry was served |
+| A session recorded with Claude Code's system prompt and its model reminder in the requests, then resumed through this daemon. Done three times, twice with the recording daemon's files replaced in place | 6, of which 3 recorded the sessions | The resumed request has pi's prompt alone and no reminder, and the model recalled a word from the first turn |
+| The first of those sessions, next turn from this bridge | 1 | The bridge imported the conversation into a new session, since its prompt digest had changed, and the model recalled the word |
+| An older bridge that also describes A's machine in its spawn request | 1 | The same request shape as from this bridge |
+
+17 of these requests went through this daemon. In them, and in the three that the proxy answered, a search of the system prompt after the billing header, the tools and the messages found no identity line, no "Claude Code", none of the login's email, names and ids, none of B's directories or its host name, no environment reminder, no date, no tool search, no resume text or marker, no mid-turn paragraph and no `<system-reminder>` tag. The only line that names the model is pi's own. A's copies of the 15 session files held none of the login's values and none of B's directories.
+
 ### Other scripts
 
 **`remote/test/pi-e2e.sh`** runs real pi with this checkout over three turns. The second turn has pi's bash tool run on A, and the third switches model, which makes the bridge rebuild the transcript. That covers the clean-start, fork and rebuild paths. With `REAL=1` it sends real requests through `diag/capture-proxy.mjs`. Against the mock API:
@@ -408,7 +441,7 @@ The test also checks every captured request for Claude Code's reminders, and SDK
 - **One connection per run.** Each turn opens a new WebSocket. Through a TLS reverse proxy to a distant B that adds about two round trips for TLS and the upgrade.
 - **Transfer that remains.** A fork returns the whole new file, and a bridge rebuild or prefix-write uploads the whole file it wrote. For a prefix-write B already holds the kept part (the parent's lines up to the cut, with a new `sessionId`), so A could send only the cut point and the imported lines; that takes new request fields. Jumping back to an older branch does not reuse that branch's session; the bridge remembers only the latest one per pi session.
 - **Session files over about 512 MiB** do not work remotely: B reads a session file as one string, and Node's strings stop there.
-- **B keeps transcripts.** B retains the private files described above for up to `--keep-days` after last use, subject to the sweep interval. Changing the client copy does not erase those files.
+- **B keeps transcripts.** B retains private files in the single-login or pooled cache described above for up to `--keep-days` after last use, subject to the sweep interval. Changing the client copy does not erase those files.
 - **B's settings are not used.** Claude Code on B needs everything beyond the OAuth login in the daemon's environment; an `apiKeyHelper` in B's `settings.json` has no effect.
 - **Worker diagnostics.** A still receives the Claude Code version, model, timings, status information and Claude Code's error text. Worker stderr and the daemon's own reasons for a failed start are in B's log.
 - **Not yet done:**
@@ -460,6 +493,7 @@ python3 -c 'import json,os; h=os.path.expanduser("~"); c=json.load(open(h+"/.cla
 Then:
 
 - `node remote/test/e2e-mock.mjs`: no usage. It needs `bwrap`, and uses `nginx` and `openssl` if installed.
+- `npm run test:remote-pool`: isolated dummy accounts and a mock API.
 - `remote/test/pi-e2e.sh`, or with `REAL=1`. pi runs with its own agent directory in the test's work dir unless `PI_CODING_AGENT_DIR` is set.
 - `remote/test/run-int-remote.sh tests/int-tool-message.mjs` (`BRIDGE_DIR` selects another checkout with dependencies).
 

@@ -1,15 +1,23 @@
 /**
- * A request the upstream refuses for good: the API refused Claude Code's login. The
- * provider call hears of it through onResponse, as `x-should-retry: false` on the
- * upstream's status, before its error event. Retry policies such as pi-limits-wait read that header; without it they
+ * A request the upstream refuses for good: the API refused Claude Code's login, or
+ * the remote daemon has no usable login left. The provider call hears of it through
+ * onResponse, as `x-should-retry: false` on the upstream's status, before its error
+ * event. Retry policies such as pi-limits-wait read that header; without it they
  * repeat a request that only a new sign-in can fix.
  */
-import { afterEach, describe, it } from "node:test";
+import { after, afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { WebSocketServer } from "ws";
+import { SUBPROTOCOL } from "pi-claude-bridge-remote/protocol";
 import activate, { __test } from "../src/index.js";
 
+// The first activation registers the provider; a later one only re-reads the config.
 let config;
-activate({ on: () => {}, registerProvider: (_name, c) => { config = c; }, registerTool: () => {} });
+const activateBridge = () => activate({ on: () => {}, registerProvider: (_name, c) => { config = c; }, registerTool: () => {} });
+activateBridge();
 const model = { ...config.models.find((m) => m.id === "claude-haiku-4-5"), api: config.api, provider: "claude-bridge" };
 
 const user = { role: "user", content: "hi", timestamp: 0 };
@@ -100,5 +108,36 @@ describe("Claude Code's own report of a refused login", () => {
 		const { log, result } = await call({ onResponse: () => { throw new Error("consumer bug"); } });
 		assert.equal(log.at(-1), "error");
 		assert.equal(result.errorMessage, expired);
+	});
+});
+
+// What remote/daemon.mjs sends for a pooled run when the API has refused every login
+// that could serve the model (remote/test/e2e-pool.mjs runs the real daemon).
+describe("a remote daemon with no usable login", async () => {
+	const daemon = new WebSocketServer({ host: "127.0.0.1", port: 0, handleProtocols: () => SUBPROTOCOL });
+	await once(daemon, "listening");
+	after(() => daemon.close());
+	let exit;
+	daemon.on("connection", (ws) => ws.once("message", () => {
+		ws.send(JSON.stringify({ type: "spawned", pid: 4242 }));
+		ws.send(JSON.stringify({ type: "exit", code: 1, signal: null, files: {}, ...exit }));
+	}));
+	mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
+	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json"), JSON.stringify({ provider: { remote: { url: `ws://127.0.0.1:${daemon.address().port}`, token: "t" } } }));
+	activateBridge();
+	const noLogin = { error: "Claude credentials expired (401); see the daemon's log", retry: false, status: 401 };
+
+	for (const summary of [false, true]) it(`reaches ${summary ? "a one-off summary call" : "the provider call"} as x-should-retry: false before the error event`, async () => {
+		exit = noLogin;
+		const { log, result } = await call({ summary });
+		assert.deepEqual(log.slice(-2), ["response 401 x-should-retry=false", "error"], log.join(","));
+		assert.equal(result.errorMessage, "Failed to spawn Claude Code process: the remote daemon stopped the run: Claude credentials expired (401); see the daemon's log");
+	});
+
+	it("says nothing when the daemon stops a run for another reason", async () => {
+		exit = { error: "could not return the session file: disk full" };
+		const { log, result } = await call();
+		assert.match(result.errorMessage, /the remote daemon stopped the run: could not return the session file/);
+		assert.ok(!log.some((entry) => entry.startsWith("response")), log.join(","));
 	});
 });

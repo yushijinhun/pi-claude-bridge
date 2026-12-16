@@ -235,8 +235,8 @@ test("is_error can be true on a result whose subtype is still success", { timeou
 });
 
 test("a login the API refuses ends the turn with a synthetic message typed authentication_failed", { timeout: 60_000 }, async () => {
-	// What src/index.ts refusalStatus keys on. Claude Code words this failure in
-	// more than one way, so it reads the typed field.
+	// What src/index.ts refusalStatus and remote/pooled-process.mjs key on. Claude
+	// Code words this failure in more than one way, so both read the typed field.
 	// Runs on a throwaway OAuth login against a local API, whatever this machine is
 	// signed in as. After a 401 Claude Code asks its sign-in service for a new
 	// token; the proxy setting keeps that request here, where it fails as it does

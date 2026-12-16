@@ -11,8 +11,10 @@
 //     B -> A   need        B has no copy matching `have`: send it (once, for a resume)
 //              spawned     { pid }
 //              exit        { code, signal, files: { [id]: { from, length } },
-//                          error? }; B then closes, and A ignores
-//                          anything after it
+//                          error?, retry?, status? }; B then closes,
+//                          and A ignores anything after it. `retry: false`
+//                          with `status`, the HTTP status that says why,
+//                          tells A that the same request cannot succeed
 //   binary, the first byte names the channel and the rest is its bytes
 //     A -> B   0 stdin     3 transcript (A's copy of the session, only after need)
 //     B -> A   1 filtered SDK stdout    2 daemon diagnostics
@@ -208,7 +210,8 @@ export const RESUME_MARKER = "[pi-claude-bridge] Continue the interrupted turn."
 /** What a run with `session.inlinePrompt` adds to claudeCodeEnv: the bridge's
  *  environment for a prompt it wrote into the session file (#274). Claude Code
  *  resumes that prompt as an interrupted turn, which the bound of 1 ms would
- *  otherwise rule out. */
+ *  otherwise rule out. A worker that takes over a turn after an account switch
+ *  gets the same. */
 export const INLINE_PROMPT_ENV = {
 	CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "1",
 	CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0",

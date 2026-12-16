@@ -119,6 +119,9 @@ class RemoteClaudeProcess extends EventEmitter {
 	exitCode = null;
 	signalCode = null;
 	pid = undefined;
+	/** `{ retry: false, status }` once the daemon has said that sending the same
+	 *  request again cannot succeed (`status`: the HTTP status that says why). */
+	verdict = undefined;
 	#connection = null;
 	/** Whether Claude Code runs on B; what the SDK writes for it waits until then. */
 	#spawned = false;
@@ -265,6 +268,7 @@ class RemoteClaudeProcess extends EventEmitter {
 		const target = request.kind !== "provider" ? null : forkAt ? sessionId : resume ?? sessionId;
 		// The daemon names why it stopped the run.
 		let failure = typeof exit.error === "string" ? `the remote daemon stopped the run: ${exit.error}` : undefined;
+		if (exit.retry === false && Number.isInteger(exit.status) && exit.status >= 400 && exit.status <= 599) this.verdict = { retry: false, status: exit.status };
 		let stored = 0;
 		try {
 			const files = Object.entries(exit.files ?? {});

@@ -47,9 +47,9 @@ function withBreakpoint(blocks, breakpoint) {
 }
 
 /**
- * Removes the resume marker from the request's user messages, so that a
- * resumed turn, and every later request of its session, reads as if the turn
- * had not stopped. Claude Code appends the marker to the
+ * Removes the resume marker from the request's user messages, so that a turn
+ * resumed after an account switch, and every later request of its session,
+ * reads as if no switch had happened. Claude Code appends the marker to the
  * last user message as a text block of its own, ends a text block in front of
  * it with a newline, and moves the request's cache breakpoint onto it; the
  * newline goes and the breakpoint moves back. A message that holds only the

@@ -74,6 +74,10 @@ Create `~/.pi/agent/claude-bridge.json`
 - `longContextExtraUsage` - set to `true` to run Opus 4.6 (on Pro) and Sonnet 4.6 with 1M context, billed through Extra Usage.
 - `remote` (experimental) - run Claude Code on another machine, the one with your Claude login, through its `claude-remote-daemon`: `{ "url": "ws://127.0.0.1:7878", "tokenFile": "~/.config/claude-remote-token" }`. Tools, files and session history stay on this machine. The daemon loads a Claude Code [mod](https://code.claude.com/docs/en/plugins/mods/overview) that removes what Claude Code adds to a conversation on its own, so the model reads [pi's prompt, tools and messages](remote/README.md#what-the-model-reads). Use the bridge from this repository and [upgrade the daemon first](remote/README.md#on-b). Claude Code then uses that machine's environment, so `autoMemoryEnabled`, `strictMcpConfig: false`, `pathToClaudeCodeExecutable` and the `env` below are ignored; pi shows a warning for the settings. `userSettings` and `disableAllHooks` have no effect there: the daemon loads no settings file on that machine.
 
+### Multiple Claude subscriptions
+
+Run a daemon with `--accounts-file` and connect through `provider.remote`, including when the daemon runs on this machine. Choose `scheduling: "priority"` (the default, higher account priority first) or `"sticky"` (keep a session's account while available). When every account is drained, `exhausted: "error"` returns a rate limit by default; use `"wait"` to wait for a reset. The daemon switches accounts without repeating completed tools and reloads the accounts file automatically. Several local or remote daemons can share the same account directories. See [daemon account setup](remote/README.md#multiple-subscriptions).
+
 ### Model overrides
 
 pi's `modelOverrides` in `~/.pi/agent/models.json` do not work correctly with pi-claude-bridge; they only apply to pi-side settings like compaction threshold. Overriding `contextWindow` or other fields requires editing `src/models.ts` directly. To pin a model to 200K, use `provider.forceTwoHundredK` instead.
@@ -153,7 +157,7 @@ An extension that reads these headers for the built-in `anthropic` provider can 
 
 When a rejected window fails the request, the error includes `retry-after-ms`: the time until Claude Code's reported reset, plus one second. [pi-limits-wait](https://github.com/gee666/pi-limits-wait) uses it to keep pi's turn waiting until the reset; the retry starts a new Claude Code process from the saved conversation.
 
-When the API refuses Claude Code's login (Claude Code reports `authentication_failed`: the sign-in expired or was revoked, and its token could not be renewed), sending the request again cannot succeed. Just before that error, the bridge reports a response with status `401` and the header `x-should-retry: false` to the same `after_provider_response` handlers. A pi-limits-wait that honors the header shows the error instead of retrying it every few seconds. Sign in again with `claude auth login` to continue.
+When the API refuses Claude Code's login (Claude Code reports `authentication_failed`: the sign-in expired or was revoked, and its token could not be renewed), sending the request again cannot succeed. Just before that error, the bridge reports a response with status `401` and the header `x-should-retry: false` to the same `after_provider_response` handlers. A pi-limits-wait that honors the header shows the error instead of retrying it every few seconds. The bridge makes the same report when a remote daemon's account pool has no usable login left (see [remote/README.md](remote/README.md)). Sign in again with `claude auth login` to continue.
 
 ### Using with @gotgenes/pi-subagents
 
