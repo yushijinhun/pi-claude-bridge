@@ -67,7 +67,7 @@ describe("loadConfig", () => {
 			}));
 			process.chdir(cwd);
 
-			assert.deepEqual(loadConfig(), { askClaude: undefined, provider: { systemPromptPreset: "claude_code" } });
+			assert.deepEqual(loadConfig(), { askClaude: undefined, provider: {} });
 		} finally {
 			process.chdir(oldCwd);
 			rmSync(cwd, { recursive: true, force: true });
@@ -83,7 +83,7 @@ describe("loadConfig", () => {
 				provider: { plan: "max" },
 			}));
 
-			assert.deepEqual(loadConfig(), { askClaude: undefined, provider: { plan: "max", systemPromptPreset: "claude_code" } });
+			assert.deepEqual(loadConfig(), { askClaude: undefined, provider: { plan: "max" } });
 		} finally {
 			if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = oldEnv;
@@ -99,34 +99,6 @@ describe("loadConfig", () => {
 			assert.equal(loaded.userSettings, provider.userSettings);
 			assert.deepEqual(settingSources(loaded), provider.userSettings === false ? [] : ["user"]);
 		}
-	}));
-
-	it("rejects an invalid systemPromptPreset", () => withTempHome(() => {
-		mkdirSync(getAgentDir(), { recursive: true });
-		writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider: { systemPromptPreset: "other" } }));
-		assert.throws(() => loadConfig(), /systemPromptPreset must be "claude_code"/);
-	}));
-
-	it("treats systemPromptPreset unset or claude_code as on", () => withTempHome(() => {
-		mkdirSync(getAgentDir(), { recursive: true });
-		for (const provider of [{}, { systemPromptPreset: "claude_code" }]) {
-			writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider }));
-			assert.deepEqual(loadConfig(), { askClaude: undefined, provider: { systemPromptPreset: "claude_code" } }, `${JSON.stringify(provider)} means on`);
-		}
-	}));
-
-	it("treats systemPromptPreset false/null as off", () => withTempHome(() => {
-		mkdirSync(getAgentDir(), { recursive: true });
-		for (const off of [false, null]) {
-			writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider: { systemPromptPreset: off } }));
-			assert.deepEqual(loadConfig(), { askClaude: undefined, provider: {} }, `${JSON.stringify(off)} means off`);
-		}
-	}));
-
-	it("rejects systemPromptPreset true", () => withTempHome(() => {
-		mkdirSync(getAgentDir(), { recursive: true });
-		writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider: { systemPromptPreset: true } }));
-		assert.throws(() => loadConfig(), /systemPromptPreset must be "claude_code"/);
 	}));
 });
 
@@ -175,5 +147,38 @@ describe("the old askClaude setting", () => {
 		enableOldSetting();
 		assert.equal(startSessions({ tools: null }).length, 1);
 		assert.doesNotThrow(() => startSessions({ ui: {} }));
+	}));
+});
+
+describe("the removed systemPromptPreset setting", () => {
+	/** The notices of two sessions, each started on its own run of the extension factory. */
+	function startSessions(preset) {
+		mkdirSync(getAgentDir(), { recursive: true });
+		writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider: { systemPromptPreset: preset } }));
+		__test.resetAskClaudeWarning();
+		const notices = [];
+		const ctx = {
+			ui: { notify: (message, type) => notices.push({ message, type }) },
+			mode: "tui", cwd: tmpdir(),
+			sessionManager: { getSessionId: () => "preset-warning" },
+			modelRegistry: { getProvider: () => true },
+		};
+		for (const reason of ["startup", "new"]) {
+			const starts = [];
+			activate({ on: (event, fn) => { if (event === "session_start") starts.push(fn); }, registerProvider: () => {} });
+			for (const start of starts) start({ reason }, ctx);
+		}
+		return notices;
+	}
+
+	it("warns once when the config still asks for Claude Code's preset", () => withTempHome(() => {
+		const notices = startSessions("claude_code");
+		assert.equal(notices.length, 1);
+		assert.equal(notices[0].type, "warning");
+		assert.match(notices[0].message, /provider\.systemPromptPreset is no longer a setting/);
+	}));
+
+	it("stays quiet when the setting was off, which is what the bridge now always does", () => withTempHome(() => {
+		for (const off of [false, null]) assert.deepEqual(startSessions(off), []);
 	}));
 });

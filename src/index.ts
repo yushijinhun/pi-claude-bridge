@@ -20,7 +20,7 @@ import { compareHistory, copyRecording, importHistory, LiveRecording, visibleRep
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
-import { claudeCodeSettings, globalConfigPath, loadConfig, settingSources, type Config } from "./config.js";
+import { asksForPreset, claudeCodeSettings, globalConfigPath, loadConfig, settingSources, type Config } from "./config.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
@@ -606,8 +606,8 @@ function debugSessionPaths(label: string, cwd: string, jsonlPath: string): void 
 }
 
 // Compare pi's values, then retain CC's own records up to the last valid cut.
-// `promptDigest` hashes the provider's whole system prompt plus the preset setting; a
-// change takes a full import, the only path on which CC records a new one.
+// `promptDigest` hashes the provider's whole system prompt; a change takes a full
+// import, the only path on which CC records a new one.
 function syncSharedSession(
 	messages: Context["messages"],
 	cwd: string,
@@ -768,6 +768,7 @@ export const __test = {
 	},
 	resetAskClaudeWarning() {
 		askClaudeWarningShown = false;
+		presetWarningShown = false;
 	},
 	resetRateLimitWarn() {
 		rateLimitWarnings.clear();
@@ -855,6 +856,8 @@ const activeQueryContexts = new Set<QueryContext>();
 // Whoever had the old askClaude setting on lost the tool on upgrade. Warned at most once
 // per module instance, which pi's per-session reruns of the factory below share.
 let askClaudeWarningShown = false;
+// provider.systemPromptPreset is gone too (asksForPreset), warned the same way.
+let presetWarningShown = false;
 
 // Share notice dedupe across queries and sessions, but track each plan window separately.
 const rateLimitWarnings = new Map<string | undefined, { resetsAt?: number; step: number; threshold?: number }>();
@@ -1959,8 +1962,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// the shared context that nobody will ever end.
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context);
 	// pi's own prompt, whole: toBridgeContext joined pi's sections via pi-ai. No
-	// capture lookup -- the prompt is forwarded as-is, as the preset's append by
-	// default or as a plain string when provider.systemPromptPreset is off.
+	// capture lookup -- the prompt is forwarded as-is, as a plain string: Claude
+	// Code's own system prompt (the claude_code preset) is not sent with it.
 	try {
 		traceAssertReady();
 	} catch (err) {
@@ -1989,7 +1992,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// Read before the consume below: with no query parked (an overflow retried
 		// after compaction), the session's mark is the only sign of the rewrite.
 		const historyRewritten = rewrittenUnderQuery || (piSessionId !== null && historyRewrittenBySession.has(piSessionId));
-		const promptDigest = createHash("sha256").update(JSON.stringify([providerSettings.systemPromptPreset ?? null, systemPromptText ?? ""])).digest("hex");
+		// The leading null is where provider.systemPromptPreset was hashed while the
+		// bridge had it: a session recorded with that setting off keeps its digest.
+		const promptDigest = createHash("sha256").update(JSON.stringify([null, systemPromptText ?? ""])).digest("hex");
 		const promptBlocks = extractUserPromptBlocks(context.messages);
 		let promptText = extractUserPrompt(context.messages) ?? "";
 		if (!promptText && !promptBlocks && (historyRewritten || unparkedToolResult)) {
@@ -2098,7 +2103,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const childEnv = traceQueryStart(traceQueryId, {
 			kind: "provider", callId: traceCallId, piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
 			model: cliModel, effort: effort ?? null, servedToolNames: Object.fromEntries(customToolNameToSdk), mcpTools: mcpTools.map((t) => t.name),
-			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText }, systemPromptPreset: providerSettings.systemPromptPreset ?? null,
+			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText },
 		}, inlinePromptUuid ? { ...baseEnv, CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : baseEnv);
 		const cliDebug = makeCliDebugOptions("provider");
 		const childProcess = new QueryProcess(cliDebug.stderr);
@@ -2114,14 +2119,15 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			// still loads by default: Bedrock/Vertex users keep env and apiKeyHelper there.
 			// `provider.userSettings: false` opts out (no hooks or plugins from it either).
 			settingSources: settingSources(providerSettings) as SettingSource[],
-			// includeGitInstructions:false drops the gitStatus block from the preset.
-			// That block is the trailing suffix of the cached system block, and a
-			// git-state transition (new file, staging, commit) rewrites it — busting
-			// the prompt cache for the whole conversation from there on (see
-			// diag/probe-git-cache.mjs). The bridge re-invokes CC per turn, so this
-			// hit on every transition. Cost here is nil: the setting also strips
-			// CC's git-workflow guidance from its Bash tool prompt, but the provider
-			// path runs CC with `tools: []`, so those definitions never ship.
+			// includeGitInstructions:false keeps CC's gitStatus block out. CC sends that
+			// block with its claude_code preset, and a git-state transition (new file,
+			// staging, commit) rewrites it — busting the prompt cache for the whole
+			// conversation from there on (see diag/probe-git-cache.mjs). With a custom
+			// system prompt, which is what the bridge sends, CC 2.1.321 and 2.1.346 send
+			// no such block either way; the setting stays in case a later one does.
+			// Its cost is nil: it also strips CC's git-workflow guidance from its Bash
+			// tool prompt, but the provider path runs CC with `tools: []`, so those
+			// definitions never ship.
 			settings: {
 				...claudeCodeSettings(providerSettings),
 				claudeMdExcludes: CLAUDE_MD_EXCLUDES,
@@ -2129,9 +2135,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				// A user's output style is persona text written for standalone Claude Code; pi owns the persona here.
 				outputStyle: "default",
 			},
-			systemPrompt: providerSettings.systemPromptPreset
-				? { type: "preset", preset: providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }
-				: systemPromptText ?? undefined,
+			systemPrompt: systemPromptText,
 			model: cliModel,
 			strictMcpConfig: strictMcpConfigEnabled,
 			extraArgs,
@@ -2383,6 +2387,10 @@ export default function (pi: ExtensionAPI) {
 			if (!pi.getAllTools?.().some((tool) => tool.name === "AskClaude")) {
 				ctx.ui?.notify?.(`claude-bridge: AskClaude is now a separate package. Install it with \`pi install npm:pi-claude-bridge-askclaude\`, or remove "askClaude" from ${globalConfigPath()}.`, "warning");
 			}
+		}
+		if (asksForPreset(config) && !presetWarningShown) {
+			presetWarningShown = true;
+			ctx.ui?.notify?.(`claude-bridge: provider.systemPromptPreset is no longer a setting. pi's system prompt is now always the whole system prompt, without Claude Code's own in front of it. Remove the setting from ${globalConfigPath()}.`, "warning");
 		}
 	});
 	pi.on("session_before_compact", (event, ctx) => {

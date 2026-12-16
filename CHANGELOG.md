@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- **Breaking: pi's prompt is always the whole system prompt** — Claude Code's own system prompt no longer goes in front of it, and `provider.systemPromptPreset` is gone; pi warns when the config still has it. A session started with Claude Code's prompt is imported again on its next turn, which misses the prompt cache once.
 - **Add: retry delay in quota errors** — A quota failure now includes `retry-after-ms` until Claude's reset, so pi-limits-wait waits until then instead of retrying every 30 minutes.
 - **Fix: no `Session boundary … is absent from the transcript` after a run that lost its records** — When a run ends before Claude Code's records reach the session file, as when Claude Code is killed, the next turn keeps what the file has and writes the rest from pi's history.
 - **Fix: cut resolution keeps a sibling attachment sharing a parent** — Raised in #327; not seen in real transcripts. Thanks @Oskii.

@@ -83,7 +83,7 @@ The bridge's own debug log has 6 events of the billed shape (`rateLimitType: "ov
 
 ### Plain-string form: November 11, 2026
 
-With `provider.systemPromptPreset: false` the bridge sends pi's whole prompt as a plain string; by default it is the `claude_code` preset's append. `diag/probe-third-party-gate.mjs`, interleaved `control` and `plain:` arms, Agent SDK 0.3.321 (CC 2.1.321), Haiku 5.5, Extra Usage disabled (`org_level_disabled`), so a gated prompt would 400 rather than bill.
+The bridge sends pi's whole prompt as a plain string. At the time of this measurement that took `provider.systemPromptPreset: false`, and the default was the `claude_code` preset's append. `diag/probe-third-party-gate.mjs`, interleaved `control` and `plain:` arms, Agent SDK 0.3.321 (CC 2.1.321), Haiku 5.5, Extra Usage disabled (`org_level_disabled`), so a gated prompt would 400 rather than bill.
 
 | plain arm | Extra Usage off |
 | --- | --- |

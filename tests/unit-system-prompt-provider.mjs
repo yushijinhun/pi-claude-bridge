@@ -1,8 +1,9 @@
-// Provider-level: the system prompt actually handed to Claude Code. By default CC's preset
-// goes in front with pi's whole prompt appended; provider.systemPromptPreset: false sends
-// pi's prompt alone as a plain string. Runs real Claude Code against a local API stub (offline, no network).
+// Provider-level: the system prompt actually handed to Claude Code. pi's whole prompt goes
+// alone, as a plain string; Claude Code's own preset is not sent with it.
+// Runs real Claude Code against a local API stub (offline, no network).
 import { it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -80,16 +81,18 @@ async function startTurn(sessionId, messages) {
 	return output;
 }
 
-it("default puts CC's preset in front with pi's prompt appended", { timeout: 120_000 }, async () => {
+it("sends pi's whole prompt as a plain string, without CC's preset", { timeout: 120_000 }, async () => {
 	writeConfig({});
 	activate();
 	__test.resetSharedSession();
-	await startTurn("sp-default", [head({ cwd }), user("hello")]);
+	await startTurn("sp-plain", [head({ cwd }), user("hello")]);
 	assert.deepEqual(launches.at(-1).settingSources, ["user"], "user settings stay enabled by default");
-	assert.deepEqual(launches.at(-1).systemPrompt, { type: "preset", preset: "claude_code", append: buildSystemPrompt({ cwd }) });
+	const systemPrompt = launches.at(-1).systemPrompt;
+	assert.equal(typeof systemPrompt, "string", "a plain string, where the preset form is an object");
+	assert.equal(systemPrompt, buildSystemPrompt({ cwd }));
 	const sent = sentSystemText();
-	assert.ok(sent.includes(buildSystemPrompt({ cwd })), "CC sends pi's prompt as the preset's append");
-	assert.ok(sent.includes("You are Claude Code"), "the CC preset is present");
+	assert.ok(sent.includes(buildSystemPrompt({ cwd })), "CC sends pi's prompt verbatim");
+	assert.ok(!sent.includes("You are Claude Code"), "no CC preset");
 });
 
 for (const userSettings of [false, true]) it(`userSettings ${userSettings} reaches the provider query`, { timeout: 120_000 }, async () => {
@@ -100,36 +103,40 @@ for (const userSettings of [false, true]) it(`userSettings ${userSettings} reach
 	assert.deepEqual(launches.at(-1).settingSources, userSettings ? ["user"] : []);
 });
 
-it("systemPromptPreset false sends pi's whole prompt as a plain string", { timeout: 120_000 }, async () => {
-	writeConfig({ systemPromptPreset: false });
-	activate();
-	__test.resetSharedSession();
-	await startTurn("sp-plain", [head({ cwd }), user("hello")]);
-	const systemPrompt = launches.at(-1).systemPrompt;
-	assert.equal(typeof systemPrompt, "string", "off is a plain string, not a preset");
-	assert.equal(systemPrompt, buildSystemPrompt({ cwd }));
-	const sent = sentSystemText();
-	assert.ok(sent.includes(buildSystemPrompt({ cwd })), "CC sends pi's prompt verbatim");
-	assert.ok(!sent.includes("You are Claude Code"), "no CC preset when off");
+// The setting that chose between the two forms is gone. A config that still has it runs
+// like any other, and a session recorded while it was off keeps its digest.
+it("a leftover systemPromptPreset changes neither the prompt nor the digest", { timeout: 120_000 }, async () => {
+	const digests = [];
+	for (const [index, leftover] of [{}, { systemPromptPreset: "claude_code" }, { systemPromptPreset: false }].entries()) {
+		writeConfig(leftover);
+		activate();
+		__test.resetSharedSession();
+		await startTurn(`sp-leftover-${index}`, [head({ cwd }), user("hello")]);
+		assert.equal(launches.at(-1).systemPrompt, buildSystemPrompt({ cwd }), JSON.stringify(leftover));
+		digests.push(__test.getSharedSession(`sp-leftover-${index}`).promptDigest);
+	}
+	assert.equal(new Set(digests).size, 1);
+	// What the bridge hashed with the setting off, before the setting was removed.
+	assert.equal(digests[0], createHash("sha256").update(JSON.stringify([null, buildSystemPrompt({ cwd })])).digest("hex"));
 });
 
-it("switching the preset changes the digest and re-imports the session", { timeout: 120_000 }, async () => {
+it("a changed prompt changes the digest and re-imports the session", { timeout: 120_000 }, async () => {
 	writeConfig({});
 	activate();
 	__test.resetSharedSession();
 	const history = [head({ cwd }), user("one")];
 	await startTurn("sp-switch", history);
 	const first = __test.getSharedSession("sp-switch");
-	// Control: the same preset again reuses the CC session.
+	// Control: the same prompt again reuses the CC session.
 	await startTurn("sp-switch", [...history, say("ACK"), user("two")]);
 	const reused = __test.getSharedSession("sp-switch");
 	assert.equal(reused.ccSessionId, first.ccSessionId, "an unchanged prompt reuses the CC session");
-	// Switching the preset changes the digest and full-imports into a new session.
-	writeConfig({ systemPromptPreset: false });
-	activate();
-	await startTurn("sp-switch", [...history, say("ACK"), user("two"), say("ACK"), user("three")]);
+	// A changed prompt changes the digest and full-imports into a new session.
+	const changed = { cwd, appendSystemPrompt: "Always cite the changelog." };
+	await startTurn("sp-switch", [head(changed), user("one"), say("ACK"), user("two"), say("ACK"), user("three")]);
 	const switched = __test.getSharedSession("sp-switch");
-	assert.notEqual(switched.promptDigest, first.promptDigest, "the preset setting is part of the digest");
+	assert.equal(launches.at(-1).systemPrompt, buildSystemPrompt(changed));
+	assert.notEqual(switched.promptDigest, first.promptDigest, "the prompt is what the digest covers");
 	assert.notEqual(switched.ccSessionId, first.ccSessionId, "a changed prompt takes a full import into a new CC session");
 	assert.equal(launches.at(-1).forkSession, undefined, "a prompt change is a full import, not a fork");
 	assert.equal(launches.at(-1).resume, switched.ccSessionId, "the full import resumes the new CC session");

@@ -68,7 +68,6 @@ Create `~/.pi/agent/claude-bridge.json`
 - `autoMemoryEnabled` - enable Claude Code's auto-memory system (default `false`).
 - `userSettings` - set to `false` to stop Claude Code reading `~/.claude/settings.json` on bridge turns (default `true`). Its hooks, plugins, `env` and `apiKeyHelper` then don't run, so use it with a subscription login, not Bedrock/Vertex. The login itself is unaffected. Project `.claude/settings*.json` is never loaded either way. Turns off everything `disableAllHooks` does, plus plugins and `env`.
 - `disableAllHooks` - stop Claude Code from running your `~/.claude/settings.json` and plugin hooks inside bridge turns (default `false`). Use it when a pi extension already runs those hooks, so they don't fire twice. Managed hooks still run.
-- `systemPromptPreset` - Claude Code's own system prompt goes in front, with pi's whole prompt appended (default `"claude_code"`). Set to `false` to make pi's prompt the whole system prompt.
 - `pathToClaudeCodeExecutable` - path to the `claude` binary. Useful if your OS/filesystem has the SDK's bundled musl/glibc binaries in a place where they can't run. For example, with Nix you can set the binary to `"/home/you/.nix-profile/bin/claude"`.
 - `forceTwoHundredK` - array of model ids to pin to 200K context (bare id, no `[1m]` suffix). Use if pi-ai declares a model at 1M but Claude Code won't serve it on your plan.
 - `plan` - set to `"max"` on a Max (or Team Premium/Enterprise) plan to run Opus 4.6 with 1M context (default `"pro"`).
@@ -139,7 +138,9 @@ For extension authors, how the bridge forwards pi's prompt, reports plan usage, 
 
 ### System prompt and message injection
 
-The bridge forwards pi's system prompt (after Claude Code's own, unless `systemPromptPreset` is `false`) and messages whole, as pi renders them, so any injection route pi honors reaches Claude Code -- `before_agent_start` (`message`, `systemPrompt`, `systemPromptOptions.sections`), `context` / `context_with_system` edits, and `--append-system-prompt` alike.
+The bridge sends pi's system prompt as the whole system prompt, without Claude Code's own, and forwards pi's messages whole, as pi renders them, so any injection route pi honors reaches Claude Code -- `before_agent_start` (`message`, `systemPrompt`, `systemPromptOptions.sections`), `context` / `context_with_system` edits, and `--append-system-prompt` alike.
+
+Claude Code still adds text of its own around them: an identity line in front of the prompt, and reminders in the conversation with its working directory and platform, the date, your login's email and the model's name.
 
 ### Plan usage for footers and quota extensions
 
