@@ -72,6 +72,7 @@ Create `~/.pi/agent/claude-bridge.json`
 - `forceTwoHundredK` - array of model ids to pin to 200K context (bare id, no `[1m]` suffix). Use if pi-ai declares a model at 1M but Claude Code won't serve it on your plan.
 - `plan` - set to `"max"` on a Max (or Team Premium/Enterprise) plan to run Opus 4.6 with 1M context (default `"pro"`).
 - `longContextExtraUsage` - set to `true` to run Opus 4.6 (on Pro) and Sonnet 4.6 with 1M context, billed through Extra Usage.
+- `remote` (experimental) - run Claude Code on another machine, the one with your Claude login, through its `claude-remote-daemon`: `{ "url": "ws://127.0.0.1:7878", "tokenFile": "~/.config/claude-remote-token" }`. Tools, files and session history stay on this machine. The daemon loads a Claude Code [mod](https://code.claude.com/docs/en/plugins/mods/overview) that removes what Claude Code adds to a conversation on its own, so the model reads [pi's prompt, tools and messages](remote/README.md#what-the-model-reads). Use the bridge from this repository and [upgrade the daemon first](remote/README.md#on-b). Claude Code then uses that machine's environment, so `autoMemoryEnabled`, `strictMcpConfig: false`, `pathToClaudeCodeExecutable` and the `env` below are ignored; pi shows a warning for the settings. `userSettings` and `disableAllHooks` have no effect there: the daemon loads no settings file on that machine.
 
 ### Model overrides
 
@@ -85,7 +86,7 @@ Claude Code inherits pi's environment. To set variables only for bridge requests
 - An empty value removes the variable.
 - Extensions calling a bridge model can pass `env` per request the same way.
 
-`CLAUDE_CONFIG_DIR`, `HOME` and `USERPROFILE` can't be set there (the turn fails), since the bridge reads Claude Code's session files through pi's own values.
+`CLAUDE_CONFIG_DIR`, `HOME` and `USERPROFILE` can't be set there (the turn fails), since the bridge reads Claude Code's session files through pi's own values. With `provider.remote`, none of this reaches Claude Code: set its variables in the daemon's environment on the other machine.
 
 This example sends bridge requests through a proxy and keeps an exported gateway (issue #107) away from Claude Code, so it uses your Claude login:
 
@@ -140,7 +141,7 @@ For extension authors, how the bridge forwards pi's prompt, reports plan usage, 
 
 The bridge sends pi's system prompt as the whole system prompt, without Claude Code's own, and forwards pi's messages whole, as pi renders them, so any injection route pi honors reaches Claude Code -- `before_agent_start` (`message`, `systemPrompt`, `systemPromptOptions.sections`), `context` / `context_with_system` edits, and `--append-system-prompt` alike.
 
-Claude Code still adds text of its own around them: an identity line in front of the prompt, and reminders in the conversation with its working directory and platform, the date, your login's email and the model's name.
+Claude Code still adds text of its own around them: an identity line in front of the prompt, and reminders in the conversation with its working directory and platform, the date, your login's email and the model's name. The [remote daemon](remote/README.md#what-the-model-reads) removes those.
 
 ### Plan usage for footers and quota extensions
 
@@ -202,7 +203,7 @@ An exported `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN`
 
 Set `CLAUDE_BRIDGE_DEBUG=1` to enable debug output:
 
-- **Bridge log** at `claude-bridge.log` in pi's agent dir (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`): provider calls, session sync decisions, tool results, CC stderr. Override location with `CLAUDE_BRIDGE_DEBUG_PATH`.
+- **Bridge log** at `claude-bridge.log` in pi's agent dir (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`): provider calls, session sync decisions, tool results and local CC stderr. Remote worker diagnostics go to the daemon log. Override location with `CLAUDE_BRIDGE_DEBUG_PATH`.
 - **Per-query CC CLI logs** at `cc-cli-logs/<timestamp>-<tag>-<seq>.log` in the same directory: the subprocess's own debug stream; tag is `provider` (or `askclaude` for the AskClaude package). Shows CC's view of session loading, API requests, and tool calls.
 
 When filing a bug about a session-resume failure (e.g. "No conversation found"), the most useful attachments are the `syncResult:` lines from the bridge log plus the matching `cc-cli-logs/` file for the failing query.

@@ -1,0 +1,5 @@
+{
+  "name": "pi-remote-context",
+  "version": "1.0.0",
+  "description": "Remove what Claude Code adds to a pi conversation on its own: its notes about the host, the date, the login and the model, its identity line and its resume text."
+}

@@ -8,7 +8,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
-import { QueryProcess } from "./query-process.js";
+import { QueryProcess, type SpawnImpl } from "./query-process.js";
+import { capRemoteResult } from "./remote-results.js";
+import { createRemoteSpawner } from "pi-claude-bridge-remote/spawner";
 import { cutCountInFile, readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
 import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
@@ -20,7 +22,7 @@ import { compareHistory, copyRecording, importHistory, LiveRecording, visibleRep
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
-import { asksForPreset, claudeCodeSettings, globalConfigPath, loadConfig, settingSources, type Config } from "./config.js";
+import { asksForPreset, claudeCodeSettings, globalConfigPath, loadConfig, remoteProviderSettings, remoteSettings, settingSources, type Config } from "./config.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
@@ -53,6 +55,8 @@ const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 const MODELS = buildModels(getModels("anthropic"));
 let providerSettings: NonNullable<Config["provider"]> = {};
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
+/** Set when Claude Code runs on another machine (provider.remote); every query spawns through it. */
+let remoteSpawner: SpawnImpl | undefined;
 
 // --- Session persistence ---
 
@@ -461,11 +465,14 @@ async function runIsolatedSummary(
 				// prompt. --safe-mode drops CLAUDE.md, skills, plugins, hooks and custom output
 				// styles (managed policy still applies); outputStyle covers built-in ones such
 				// as "Concise"; --disable-slash-commands keeps a prompt that starts with "/" literal.
-				settings: { outputStyle: "default" },
-				extraArgs: { "safe-mode": null, "disable-slash-commands": null },
+				// Remotely, the daemon builds the command line itself (remote/protocol.mjs
+				// claudeArgs) and loads none of its machine's settings; it marks prompts
+				// client_composed, so slash commands stay literal there too.
+				...(remoteSpawner
+					? { settings: { autoMemoryEnabled: false }, settingSources: [] as SettingSource[] }
+					: { settings: { outputStyle: "default" }, extraArgs: { "safe-mode": null, "disable-slash-commands": null }, settingSources: settingSources(providerSettings) as SettingSource[] }),
 				tools: [],
 				strictMcpConfig: true,
-				settingSources: settingSources(providerSettings) as SettingSource[],
 				skills: [],
 				persistSession: false,
 				systemPrompt: context.systemPrompt,
@@ -474,6 +481,7 @@ async function runIsolatedSummary(
 				...(effort ? { effort } : {}),
 				...(thinking ? { thinking } : {}),
 				...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
+				...(remoteSpawner ? { spawnClaudeCodeProcess: remoteSpawner, verbatimPrompts: true } : {}),
 				...makeCliDebugOptions("compact-summary"),
 			},
 		});
@@ -878,6 +886,8 @@ const activeQueryContexts = new Set<QueryContext>();
 let askClaudeWarningShown = false;
 // provider.systemPromptPreset is gone too (asksForPreset), warned the same way.
 let presetWarningShown = false;
+// Settings that remote mode ignores (remoteProviderSettings), warned the same way.
+let remoteWarningShown = false;
 
 // Share notice dedupe across queries and sessions, but track each plan window separately.
 const rateLimitWarnings = new Map<string | undefined, { resetsAt?: number; step: number; threshold?: number }>();
@@ -1755,7 +1765,8 @@ async function deliverToolResults(
 	}
 
 	debug(`provider: tool results, ${results.length} results, ${c.pendingToolCalls.size} waiting handlers, ctx.msgs=${contextLength}`);
-	for (const result of results) {
+	for (const piResult of results) {
+		const result = remoteSpawner ? capRemoteResult(piResult) : piResult;
 		const id = result.toolCallId;
 		if (id && c.pendingToolCalls.has(id)) {
 			const pending = c.pendingToolCalls.get(id)!;
@@ -2039,6 +2050,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// synthetic "No response requested." assistant reply. Write the prompt into
 		// the transcript instead and let the bundled CC resume it (#274). An
 		// alternate binary keeps the stdin path; it may not support this contract.
+		// Remote mode resumes it too: the spawner reads the resume variable set below,
+		// and the daemon sets the variables and --await-initialize for its own binary.
 		const prompt = promptBlocks ?? promptText;
 		const inlinePrompt = !claudeExecutable && prompt && canResumeInline(prompt) ? prompt : undefined;
 		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt);
@@ -2137,7 +2150,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText },
 		}, inlinePromptUuid ? { ...baseEnv, CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : baseEnv);
 		const cliDebug = makeCliDebugOptions("provider");
-		const childProcess = new QueryProcess(cliDebug.stderr);
+		const childProcess = new QueryProcess(cliDebug.stderr, remoteSpawner);
 		const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 			cwd,
 			env: childEnv,
@@ -2181,6 +2194,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
 			...cliDebug,
 			spawnClaudeCodeProcess: childProcess.spawn,
+			// Remotely, an `@path` would expand from the other machine's files.
+			...(remoteSpawner ? { verbatimPrompts: true } : {}),
 		};
 
 		debug("provider: fresh query",
@@ -2372,8 +2387,18 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 export default function (pi: ExtensionAPI) {
 	const config = loadConfig();
 	debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
-	debug("loadConfig:", JSON.stringify(config));
+	// Users attach this log to issues; an inline provider.remote.token stays out of it.
+	debug("loadConfig:", JSON.stringify(config, (key, value) => (key === "token" && typeof value === "string" ? "(redacted)" : value)));
 	providerSettings = config.provider ?? {};
+	const remote = remoteSettings(providerSettings);
+	let remoteIgnored: string[] = [];
+	// pi reruns this factory per session in the same module; follow the config each time.
+	remoteSpawner = undefined;
+	if (remote) {
+		({ provider: providerSettings, ignored: remoteIgnored } = remoteProviderSettings(providerSettings));
+		remoteSpawner = createRemoteSpawner(remote);
+		debug(`remote: Claude Code runs through ${remote.url}${remoteIgnored.length ? `; ignoring ${remoteIgnored.join(", ")}` : ""}`);
+	}
 	// Opus 4.6 and Sonnet 4.6 need these settings to know if they're eligible for 1M context
 	// Validate at the boundary: a non-array here would throw inside every
 	// claudeCodeModelId call and brick the extension at activation.
@@ -2424,6 +2449,10 @@ export default function (pi: ExtensionAPI) {
 		if (asksForPreset(config) && !presetWarningShown) {
 			presetWarningShown = true;
 			ctx.ui?.notify?.(`claude-bridge: provider.systemPromptPreset is no longer a setting. pi's system prompt is now always the whole system prompt, without Claude Code's own in front of it. Remove the setting from ${globalConfigPath()}.`, "warning");
+		}
+		if (remoteIgnored.length && !remoteWarningShown) {
+			remoteWarningShown = true;
+			ctx.ui?.notify?.(`claude-bridge: Claude Code runs on another machine (provider.remote), so these settings are ignored: ${remoteIgnored.join(", ")}. Remove them from ${globalConfigPath()}.`, "warning");
 		}
 	});
 	pi.on("session_before_compact", (event, ctx) => {
