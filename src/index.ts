@@ -376,6 +376,22 @@ async function reportHeldRateLimit(c: QueryContext, model: Model<any>): Promise<
 	}
 }
 
+/** The HTTP status of a failure Claude Code reports that sending the same request again cannot
+ *  fix. Its login was refused: the API answered 401 and the token could not be renewed, or the
+ *  login reached its time limit. Only the first carries a status, so the typed field decides. */
+function refusalStatus(message: SDKMessage): number | undefined {
+	return message.type === "assistant" && message.error === "authentication_failed" ? 401 : undefined;
+}
+
+/** For endStream: tells the stream's owner that the upstream refused the request for good, the
+ *  way a provider's HTTP response would. `x-should-retry: false` is what retry policies read
+ *  (pi-limits-wait, and the Anthropic and OpenAI SDKs for their own requests); without it they
+ *  repeat a request that needs a new sign-in. `status` undefined: nothing to report. */
+function refusalReport(status: number | undefined, onResponse: SimpleStreamOptions["onResponse"], model: Model<any>): (() => unknown) | undefined {
+	if (status === undefined || !onResponse) return undefined;
+	return () => onResponse({ status, headers: { "x-should-retry": "false" } }, model);
+}
+
 /** `context` must already be in bridge shape (toBridgeContext). */
 function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleStreamOptions, traceCallId?: string): AssistantMessageEventStream {
 	const stream = createAssistantMessageEventStream();
@@ -409,6 +425,9 @@ async function runIsolatedSummary(
 ): Promise<void> {
 	let sdkQuery: ReturnType<typeof query> | undefined;
 	let wasAborted = false;
+	// Why the request cannot succeed if sent again, from Claude Code's own report.
+	let refused: number | undefined;
+	const refusal = () => refusalReport(refused, options?.onResponse, model);
 	const traceQueryId = traceId("summary");
 	const onAbort = () => {
 		wasAborted = true;
@@ -476,6 +495,7 @@ async function runIsolatedSummary(
 				firstEventLogged = true;
 			}
 			if (wasAborted) break;
+			refused ??= refusalStatus(message);
 
 			if (message.type === "assistant") {
 				for (const block of (message as any).message?.content ?? []) {
@@ -495,7 +515,7 @@ async function runIsolatedSummary(
 		if (errorText || !text.trim()) {
 			const msg = errorText ?? "Claude Code summary returned empty text";
 			debug(`compact summary: error ${msg}`);
-			endStream(stream, { type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
+			endStream(stream, { type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) }, refusal());
 			return;
 		}
 
@@ -508,7 +528,7 @@ async function runIsolatedSummary(
 		if (wasAborted) return endAborted();
 		const msg = errorMessage(err);
 		debug("runIsolatedSummary threw; pushing terminal error", err);
-		endStream(stream, { type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
+		endStream(stream, { type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) }, refusal());
 	} finally {
 		options?.signal?.removeEventListener("abort", onAbort);
 		if (sdkQuery) traceEvent("query-end", { queryId: traceQueryId, aborted: wasAborted });
@@ -1047,8 +1067,18 @@ function mapStopReason(reason: string | undefined): "stop" | "length" | "toolUse
 const completedStreams = new WeakSet<object>();
 
 /** Push a stream's terminal event and end it. Marked complete before end():
- *  claimCurrentPiStream's stale-stream warning and bindRunSignal read the mark. */
-function endStream(stream: AssistantMessageEventStream, event: AssistantMessageEvent): void {
+ *  claimCurrentPiStream's stale-stream warning and bindRunSignal read the mark.
+ *  `report` (refusalReport) runs first, as a provider's HTTP response precedes its
+ *  events; the event follows once it settles. The stream counts as complete at once:
+ *  its owner has let go of it. A failing consumer must not keep the turn from ending. */
+function endStream(stream: AssistantMessageEventStream, event: AssistantMessageEvent, report?: () => unknown): void {
+	if (report) {
+		completedStreams.add(stream);
+		void Promise.resolve().then(report)
+			.catch((error) => debug("refusal: onResponse failed", error))
+			.then(() => { stream.push(event); stream.end(); });
+		return;
+	}
 	stream.push(event);
 	completedStreams.add(stream);
 	stream.end();
@@ -1056,8 +1086,8 @@ function endStream(stream: AssistantMessageEventStream, event: AssistantMessageE
 
 /** End the context's current pi stream with `event` and detach it. The caller
  *  must have checked that there is one. */
-function endCurrentPiStream(c: QueryContext, event: AssistantMessageEvent): void {
-	endStream(c.currentPiStream!, event);
+function endCurrentPiStream(c: QueryContext, event: AssistantMessageEvent, report?: () => unknown): void {
+	endStream(c.currentPiStream!, event, report);
 	c.currentPiStream = null;
 }
 
@@ -1560,6 +1590,7 @@ async function consumeQuery(
 			const started = (message as any).event.message;
 			traceEvent("api-message", { queryId: traceQueryId, apiMessageId: started?.id ?? null, model: started?.model ?? null, usage: started?.usage ?? null });
 		}
+		queryCtx.refusalStatus ??= refusalStatus(message);
 		let resultError: string | undefined;
 		if (message.type === "result") {
 			queryCtx.sawResult = true;
@@ -2264,7 +2295,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (queryCtx.turnOutput && queryCtx.currentPiStream) {
 				queryCtx.turnOutput.stopReason = wasAborted ? "aborted" : "error";
 				queryCtx.turnOutput.errorMessage ??= errorMessage(error);
-				endCurrentPiStream(queryCtx, { type: "error", reason: wasAborted ? "aborted" : "error", error: queryCtx.turnOutput });
+				// Claude Code's own report of a refused login.
+				const refusal = wasAborted ? undefined : refusalReport(queryCtx.refusalStatus, queryCtx.currentOnResponse, model);
+				endCurrentPiStream(queryCtx, { type: "error", reason: wasAborted ? "aborted" : "error", error: queryCtx.turnOutput }, refusal);
 			}
 		};
 		// A query failure (SDK rejection, error result, abort). onAbort already

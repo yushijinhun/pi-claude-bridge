@@ -234,6 +234,58 @@ test("is_error can be true on a result whose subtype is still success", { timeou
 	}
 });
 
+test("a login the API refuses ends the turn with a synthetic message typed authentication_failed", { timeout: 60_000 }, async () => {
+	// What src/index.ts refusalStatus keys on. Claude Code words this failure in
+	// more than one way, so it reads the typed field.
+	// Runs on a throwaway OAuth login against a local API, whatever this machine is
+	// signed in as. After a 401 Claude Code asks its sign-in service for a new
+	// token; the proxy setting keeps that request here, where it fails as it does
+	// for a login that can no longer be renewed.
+	const configDir = mkdtempSync(join(tmpdir(), "cc-refused-login-"));
+	writeFileSync(join(configDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-oat01-contract", refreshToken: "dummy", expiresAt: Date.now() + 86400_000, scopes: ["user:inference", "user:profile"], subscriptionType: "max", rateLimitTier: "default_claude_max_20x" } }), { mode: 0o600 });
+	const api = createServer((req, res) => {
+		req.resume();
+		req.on("end", () => {
+			if (!/^\/v1\/messages(\?|$)/.test(req.url)) return res.writeHead(404).end();
+			res.writeHead(401, { "content-type": "application/json" });
+			res.end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "OAuth access token has expired. Re-authenticate to continue." } }));
+		});
+	});
+	await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
+	const ownLogin = /^(ANTHROPIC_|CLAUDE_CODE_OAUTH|CLAUDE_CODE_API_KEY|CLAUDE_CODE_USE_)/;
+	const messages = [];
+	let threw = null;
+	try {
+		for await (const message of query({
+			prompt: "Say OK.",
+			options: providerOptions({
+				maxTurns: 1, persistSession: false, settingSources: [],
+				env: {
+					...Object.fromEntries(Object.entries(process.env).filter(([name]) => !ownLogin.test(name))),
+					CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.address().port}`, _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL: "1",
+					HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1,localhost",
+					ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1",
+				},
+			}),
+		})) messages.push(message);
+	} catch (error) {
+		threw = error;
+	} finally {
+		api.closeAllConnections();
+		api.close();
+		rmSync(configDir, { recursive: true, force: true });
+	}
+
+	const report = messages.findLast((m) => m.type === "assistant");
+	assert.ok(report, `no assistant message preceded the failure: ${JSON.stringify(messages.map((m) => m.type))}`);
+	assert.equal(report.error, "authentication_failed", JSON.stringify(report).slice(0, 400));
+	assert.equal(report.message.model, "<synthetic>");
+	const result = messages.findLast((m) => m.type === "result");
+	assert.equal(result?.is_error, true, JSON.stringify(result));
+	assert.equal(result.subtype, "success");
+	assert.match(threw?.message ?? "", /Failed to authenticate/, `SDK swallowed the cause: ${threw?.message}`);
+});
+
 test("result.modelUsage reports the served context window", { timeout: 120_000 }, async () => {
 	// The only place the runtime entitlement is observable — model.contextWindow
 	// is what pi registered, not what the account actually got (issue #18).

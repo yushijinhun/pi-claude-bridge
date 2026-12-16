@@ -89,6 +89,9 @@ export class QueryContext {
 	/** Last rate-limit rejection seen on this query. Claude Code sends it just before the
 	 *  failure it caused, which is the only thing tying the two together. */
 	rateLimitRejection: RateLimitInfo | null = null;
+	/** HTTP status of a failure Claude Code reported that sending the same request again
+	 *  cannot fix (refusalStatus in index.ts). The stream's owner hears of it with the error. */
+	refusalStatus: number | undefined;
 	/** pi session this query serves, from SimpleStreamOptions.sessionId at fresh-query
 	 *  setup. A bridge process serves several pi sessions at once (subagents run their
 	 *  own AgentSessions), and history rewrites must only discard the rewriting

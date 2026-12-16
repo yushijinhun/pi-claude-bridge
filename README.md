@@ -152,6 +152,8 @@ An extension that reads these headers for the built-in `anthropic` provider can 
 
 When a rejected window fails the request, the error includes `retry-after-ms`: the time until Claude Code's reported reset, plus one second. [pi-limits-wait](https://github.com/gee666/pi-limits-wait) uses it to keep pi's turn waiting until the reset; the retry starts a new Claude Code process from the saved conversation.
 
+When the API refuses Claude Code's login (Claude Code reports `authentication_failed`: the sign-in expired or was revoked, and its token could not be renewed), sending the request again cannot succeed. Just before that error, the bridge reports a response with status `401` and the header `x-should-retry: false` to the same `after_provider_response` handlers. A pi-limits-wait that honors the header shows the error instead of retrying it every few seconds. Sign in again with `claude auth login` to continue.
+
 ### Using with @gotgenes/pi-subagents
 
 Requires the following in `~/.pi/agent/subagents.json`: `{"promptInheritance": {"claude-bridge": "portable"}}`
