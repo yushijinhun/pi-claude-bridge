@@ -24,6 +24,8 @@ export type RateLimitInfo = {
 	utilization?: number;
 	overageStatus?: string;
 	overageResetsAt?: number;
+	/** Extra Usage is serving requests while the plan window is rejected. */
+	isUsingOverage?: boolean;
 	unifiedWindows?: Record<string, UsageWindow | undefined>;
 };
 

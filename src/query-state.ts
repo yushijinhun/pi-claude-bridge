@@ -88,7 +88,7 @@ export class QueryContext {
 	bindRunSignal: ((signal: AbortSignal | undefined, runStream: AssistantMessageEventStream) => void) | null = null;
 	/** Last rate-limit rejection seen on this query. Claude Code sends it just before the
 	 *  failure it caused, which is the only thing tying the two together. */
-	rateLimitRejection: { rateLimitType?: string; resetsAt?: number } | null = null;
+	rateLimitRejection: RateLimitInfo | null = null;
 	/** pi session this query serves, from SimpleStreamOptions.sessionId at fresh-query
 	 *  setup. A bridge process serves several pi sessions at once (subagents run their
 	 *  own AgentSessions), and history rewrites must only discard the rewriting
